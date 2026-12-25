@@ -520,6 +520,24 @@ local_src() {
 # keboola/ui = ~/gt/kbc-ui
 EOF
 
+# A TUI that is still booting or folding a paste can swallow the Enter that came with the prompt.
+# Wait until the agent works; while it stays idle press Enter again. Never when blocked: Enter could approve a dialog.
+confirm_submitted() {
+  local pane="$1" try status
+  for try in 1 2 3 4; do
+    status="$("$HERDR" agent wait "$pane" --until working --until blocked --timeout 5000 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null)"
+    [ "$status" = working ] && return 0
+    [ "$status" = blocked ] && return 1
+    [ "$try" = 4 ] && return 1
+    status="$("$HERDR" agent get "$pane" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null)"
+    case "$status" in
+      working|done) return 0 ;;
+      idle) "$HERDR" pane send-keys "$pane" enter >/dev/null 2>&1 ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
 # 'cc'/'co' verbs: attach a fresh Claude Code or Codex session to a PR in its own herdr workspace.
 # Checks out the PR into a per-PR dir (worktree of your mapped clone from
 # repos.conf, else a full clone; reused on later calls), spawns workspace +
@@ -632,22 +650,26 @@ spawn_agent_session() {
   tmpl="${tmpl//\{repo\}/$repo}"
   if [[ "$tmpl" == @* ]]; then
     [ -z "$pane" ] && { printf '  row %s: no pane id — run "%s" manually\n' "$n" "$follow"; return; }
-    # Let the coding agent boot before sending the prompt. Submit exactly once:
-    # pane output is not a reliable acknowledgement, and retrying based on a
-    # missing echo can submit the same prompt twice.
-    "$HERDR" agent wait "$pane" --status idle --timeout 90000 >/dev/null 2>&1
-    local payload="${tmpl#@}" send_ok=0
+    # Let the coding agent boot before sending the prompt. Type the text exactly once:
+    # pane output is not a reliable acknowledgement, and retyping based on a
+    # missing echo can submit the same prompt twice. confirm_submitted only repeats Enter.
+    local payload="${tmpl#@}" send_ok=0 send_err="" wait_flag=--until
+    [[ "$("$HERDR" agent wait --help 2>&1)" == *"--until"* ]] || wait_flag=--status # older Herdr
+    "$HERDR" agent wait "$pane" "$wait_flag" idle --timeout 90000 >/dev/null 2>&1
     sleep 3
     prompt_help="$("$HERDR" agent prompt --help 2>&1)"
     if [[ "$prompt_help" == *"Usage: herdr agent prompt"* ]]; then
-      "$HERDR" agent prompt "$pane" "$payload" >/dev/null 2>&1 && send_ok=1
+      send_err="$("$HERDR" agent prompt "$pane" "$payload" 2>&1)" && send_ok=1
     else
       "$HERDR" pane run "$pane" "$payload" >/dev/null 2>&1 && send_ok=1
     fi
-    if [ "$send_ok" = 1 ]; then
-      printf '  row %s: sent %s to the new session\n' "$n" "$follow"
+    if [ "$send_ok" = 0 ]; then
+      send_err="$(jq -r '.error.message // empty' <<<"$send_err" 2>/dev/null)"
+      printf '  row %s: could not submit %s%s — inspect the new session before retrying ":%s%s"\n' "$n" "$follow" "${send_err:+ ($send_err)}" "$n" "$follow"
+    elif [ "$wait_flag" = --until ] && ! confirm_submitted "$pane"; then
+      printf '  row %s: %s typed, but the agent did not start working (a dialog may be open) — check workspace %s\n' "$n" "$follow" "$wsid"
     else
-      printf '  row %s: could not submit %s — inspect the new session before retrying ":%s%s"\n' "$n" "$follow" "$n" "$follow"
+      printf '  row %s: sent %s to the new session\n' "$n" "$follow"
     fi
   else
     (cd "$dir" && bash -c "$tmpl")
