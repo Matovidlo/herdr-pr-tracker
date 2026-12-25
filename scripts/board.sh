@@ -596,7 +596,13 @@ spawn_agent_session() {
     # ponytail: shell is foreground but zle may still be initializing; the first typed char got dropped ("odex"). Fixed 1s settle, poll for a prompt if it still races.
     sleep 1
     # --kind already selects the executable; only pass agent-specific args.
-    out="$("$HERDR" agent start "$start_name" --kind "$kind" --pane "$root" -- "${args[@]}" 2>&1)"
+    # The shell is in front from the start, but its rc files keep putting children (bash, cat) there for seconds
+    # on a loaded machine. Herdr rejects the pane before typing anything, so retrying that one error is safe.
+    for try in {1..40}; do
+      out="$("$HERDR" agent start "$start_name" --kind "$kind" --pane "$root" -- "${args[@]}" 2>&1)"
+      [[ "$out" == *"is not an available shell"* ]] || break
+      sleep 0.5
+    done
     close_root=0
   elif [[ "$start_help" == *"--workspace"* ]]; then
     # Preserve stderr: it contains startup failures such as a missing CLI.
